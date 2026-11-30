@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pid 1894 · Flame</title>
+<style>
+:root{--bg:#f7f5f0;--panel:#fff;--fg:#1d1b17;--muted:#74706a;--line:#e3dfd6;--accent:#c2410c;--focus:#c2410c33}
+@media (prefers-color-scheme:dark){:root{--bg:#12110f;--panel:#1a1917;--fg:#ece8df;--muted:#948f84;--line:#2b2925;--accent:#ff8a4c;--focus:#ff8a4c33}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px;padding:16px 20px 8px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:.02em}
+.brand svg{width:20px;height:20px;color:var(--accent)}
+h1{font-size:15px;font-weight:600;margin:0;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:50ch}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto}
+.chip{border:1px solid var(--line);background:var(--panel);border-radius:999px;padding:2px 10px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.chip b{color:var(--fg);font-weight:600}
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;padding:6px 20px 10px}
+input[type=search]{flex:1 1 220px;max-width:420px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--fg);font:inherit}
+input[type=search]:focus{outline:2px solid var(--focus);border-color:var(--accent)}
+button{padding:6px 11px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--fg);font:inherit;cursor:pointer}
+button:hover{border-color:var(--accent)}
+#match{color:var(--muted);font-size:12px}
+#crumbs{display:flex;flex-wrap:wrap;gap:4px;padding:0 20px 8px;font-size:12px;color:var(--muted);min-height:20px}
+#crumbs span{cursor:pointer;max-width:28ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#crumbs span:hover{color:var(--accent)}
+#crumbs span:last-child{color:var(--fg);font-weight:600}
+#crumbs span+span::before{content:"›";margin-right:4px;color:var(--muted)}
+main{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:14px;padding:0 20px 20px;align-items:start}
+@media (max-width:980px){main{grid-template-columns:minmax(0,1fr)}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px}
+#wrap{display:flex;flex-direction:column;min-height:340px;overflow:hidden;padding:8px}
+#stage{position:relative}
+canvas{display:block}
+#ov{position:absolute;left:0;top:0;pointer-events:none}
+aside h2{margin:0;padding:12px 14px 8px;font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+#hot{width:100%;border-collapse:collapse;font-size:12px}
+#hot th{padding:2px 8px 4px;text-align:right;font-weight:500;color:var(--muted)}
+#hot th:last-child{text-align:left}
+#hot td{padding:4px 8px;border-top:1px solid var(--line);cursor:pointer;white-space:nowrap}
+#hot td.fn{max-width:0;width:100%;overflow:hidden;text-overflow:ellipsis;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+#hot td.num{text-align:right;font-variant-numeric:tabular-nums;color:var(--muted)}
+#hot tr:hover td{background:var(--focus)}
+#tip{position:fixed;z-index:10;pointer-events:none;background:var(--fg);color:var(--bg);padding:6px 9px;border-radius:7px;font-size:12px;max-width:min(560px,90vw);display:none;box-shadow:0 4px 18px #0004}
+#tip b{display:block;word-break:break-all;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;margin-bottom:2px}
+footer{padding:0 20px 24px;color:var(--muted);font-size:12px}
+#empty{padding:56px 20px;text-align:center;color:var(--muted)}
+kbd{border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:11px}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.6 2.2c.3 2.6-.7 4.2-2.1 5.9C9 9.9 7 11.7 7 14.7 7 18 9.2 21 12.4 21c3.3 0 5.6-2.5 5.6-5.7 0-2.4-1.2-3.9-2.3-5.2-.3 1.1-.9 1.9-1.8 2.3.6-3.4-.1-6.6-1.3-10.2zM12 19c-1.3 0-2.2-1-2.2-2.4 0-1.6 1.2-2.4 2.2-3.7 1 1.3 2.2 2.1 2.2 3.7 0 1.4-.9 2.4-2.2 2.4z"/></svg>
+    Flame
+  </div>
+  <h1 id="title"></h1>
+  <div class="chips" id="chips"></div>
+</header>
+<div class="bar">
+  <input id="q" type="search" placeholder="Search frames (regex)  ·  press /" autocomplete="off" spellcheck="false">
+  <span id="match"></span>
+  <button id="invert" title="Flip between flame (root at bottom) and icicle (root at top)">Flame</button>
+  <button id="reset">Reset zoom</button>
+</div>
+<div id="crumbs"></div>
+<main>
+  <div class="card" id="wrap">
+    <div id="stage"><canvas id="cv"></canvas><canvas id="ov"></canvas></div>
+    <div id="empty" hidden>No samples were recorded.</div>
+  </div>
+  <aside class="card">
+    <h2>Hot functions</h2>
+    <table id="hot"><thead><tr><th>self</th><th>total</th><th>function</th></tr></thead><tbody></tbody></table>
+  </aside>
+</main>
+<footer>Click a frame to zoom (click it again to go up one level) · <kbd>/</kbd> search · <kbd>Esc</kbd> reset · click a hot function to highlight it</footer>
+<div id="tip"></div>
+<script>
+const D = {"title":"pid 1894","meta":{"hz":99,"secs":3.000070328,"threads":2,"paused_pct":10.973474202502095},"tree":{"n":"all","v":594,"c":[{"n":"bench","v":594,"c":[{"n":"[libc.so.6]","v":594,"c":[{"n":"[libc.so.6]","v":594,"c":[{"n":"worker","v":594,"c":[{"n":"spin","v":594}]}]}]}]}]},"hot":[{"n":"spin","s":594,"t":594},{"n":"[libc.so.6]","s":0,"t":594},{"n":"bench","s":0,"t":594},{"n":"worker","s":0,"t":594}]};
+(function () {
+  const $ = s => document.querySelector(s);
+  const cv = $('#cv'), ctx = cv.getContext('2d'), ov = $('#ov'), octx = ov.getContext('2d');
+  const wrap = $('#wrap'), tip = $('#tip'), qEl = $('#q');
+  const ROW = 20, MINPX = 0.6, MONO = '12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace';
+  const fmtN = n => n.toLocaleString('en-US');
+  const pct = (v, t) => { const p = t ? 100 * v / t : 0; return (p < 0.1 && p > 0 ? p.toFixed(3) : p.toFixed(p < 10 ? 2 : 1)) + '%'; };
+  const dark = () => matchMedia('(prefers-color-scheme: dark)').matches;
+
+  const root = D.tree;
+  $('#title').textContent = D.title;
+  document.title = D.title + ' · Flame';
+
+  // Prepare tree: parent links + self time.
+  (function () {
+    const st = [root]; root.p = null;
+    while (st.length) {
+      const n = st.pop(); n.c = n.c || []; let s = 0;
+      for (const c of n.c) { c.p = n; s += c.v; st.push(c); }
+      n.s = Math.max(0, n.v - s);
+    }
+  })();
+
+  // Header chips.
+  (function () {
+    const chips = $('#chips'), m = D.meta || {};
+    const chip = (k, v) => { const s = document.createElement('span'); s.className = 'chip'; s.append(k + ' '); const b = document.createElement('b'); b.textContent = v; s.append(b); chips.append(s); };
+    chip('samples', fmtN(root.v));
+    if (m.secs != null) chip('duration', m.secs.toFixed(1) + 's');
+    if (m.hz) chip('rate', m.hz + ' Hz');
+    if (m.threads) chip('threads', m.threads);
+    if (m.paused_pct != null) chip('target paused', m.paused_pct.toFixed(2) + '%');
+  })();
+
+  // Hot functions table.
+  (function () {
+    const body = $('#hot tbody'), max = Math.max(1, ...D.hot.map(h => h.s));
+    for (const h of D.hot.slice(0, 40)) {
+      const tr = document.createElement('tr');
+      const a = document.createElement('td'); a.className = 'num'; a.textContent = pct(h.s, root.v);
+      const b = document.createElement('td'); b.className = 'num'; b.textContent = pct(h.t, root.v);
+      const c = document.createElement('td'); c.className = 'fn'; c.textContent = h.n; c.title = h.n;
+      a.style.background = `linear-gradient(90deg, var(--focus) ${(100 * h.s / max).toFixed(1)}%, transparent 0)`;
+      tr.append(a, b, c);
+      tr.addEventListener('click', () => { qEl.value = '^' + h.n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'; setQuery(qEl.value); });
+      body.append(tr);
+    }
+  })();
+
+  let flame = true, zoom = root, W = 0, H = 0, rects = [], buckets = [], maxD = 0, hover = null, query = null;
+  const colorCache = new Map();
+  function hash(s) { let x = 5381; for (let i = 0; i < s.length; i++) x = ((x << 5) + x + s.charCodeAt(i)) | 0; return x >>> 0; }
+  function color(name, d) {
+    const k = (d ? 'd' : 'l') + name; let c = colorCache.get(k);
+    if (c) return c;
+    if (name[0] === '[') c = d ? 'hsl(30 6% 46%)' : 'hsl(36 8% 78%)';
+    else {
+      const h = hash(name);
+      c = `hsl(${(6 + (h % 1000) / 1000 * 46).toFixed(0)} ${72 + ((h >>> 10) % 20)}% ${(d ? 52 : 60) + ((h >>> 15) % 10)}%)`;
+    }
+    colorCache.set(k, c); return c;
+  }
+
+  function layout() {
+    rects = []; buckets = []; maxD = 0;
+    const st = [[zoom, 0, 1, 0]];
+    while (st.length) {
+      const [n, x, w, d] = st.pop();
+      const r = { n, x, w, d };
+      rects.push(r); (buckets[d] = buckets[d] || []).push(r);
+      if (d > maxD) maxD = d;
+      let cx = x; const k = w / n.v;
+      for (const c of n.c) { const cw = c.v * k; if (cw * W >= MINPX) st.push([c, cx, cw, d + 1]); cx += cw; }
+    }
+  }
+
+  function draw() {
+    const dpr = window.devicePixelRatio || 1, d = dark();
+    layout();
+    H = (maxD + 1) * ROW;
+    for (const c of [cv, ov]) { c.style.width = W + 'px'; c.style.height = H + 'px'; c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+    wrap.style.justifyContent = flame ? 'flex-end' : 'flex-start';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+    ctx.font = MONO; ctx.textBaseline = 'middle';
+    const cw = ctx.measureText('M').width, text = d ? '#160c05' : '#2a1608', hit = d ? '#c4b5fd' : '#a78bfa';
+    for (const r of rects) {
+      const n = r.n, px = r.x * W, pw = r.w * W, y = flame ? H - (r.d + 1) * ROW : r.d * ROW;
+      ctx.globalAlpha = query && !n.m ? 0.28 : 1;
+      ctx.fillStyle = n.m ? hit : color(n.n, d);
+      ctx.fillRect(px + 0.5, y + 0.5, Math.max(pw - 1, 0.5), ROW - 1);
+      if (pw > cw * 3) {
+        const max = Math.floor((pw - 6) / cw); let t = n.n;
+        if (t.length > max) t = t.slice(0, Math.max(max - 1, 1)) + '…';
+        ctx.fillStyle = text; ctx.fillText(t, px + 3, y + ROW / 2 + 0.5);
+      }
+    }
+    ctx.globalAlpha = 1;
+    drawHover();
+  }
+
+  function drawHover() {
+    const dpr = window.devicePixelRatio || 1;
+    octx.setTransform(dpr, 0, 0, dpr, 0, 0); octx.clearRect(0, 0, W, H);
+    if (!hover) return;
+    const y = flame ? H - (hover.d + 1) * ROW : hover.d * ROW;
+    octx.strokeStyle = getComputedStyle(document.body).color; octx.lineWidth = 1.5;
+    octx.strokeRect(hover.x * W + 1, y + 1, Math.max(hover.w * W - 2, 1), ROW - 2);
+  }
+
+  function crumbs() {
+    const el = $('#crumbs'); el.textContent = '';
+    const path = []; for (let n = zoom; n; n = n.p) path.unshift(n);
+    for (const n of path) {
+      const s = document.createElement('span'); s.textContent = n.n; s.title = n.n;
+      s.addEventListener('click', () => { zoom = n; hover = null; crumbs(); draw(); });
+      el.append(s);
+    }
+  }
+
+  function setQuery(q) {
+    query = null;
+    if (q) { try { query = new RegExp(q, 'i'); } catch (e) { query = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'); } }
+    let matched = 0; const st = [[root, false]];
+    while (st.length) {
+      const [n, anc] = st.pop(), m = !!query && query.test(n.n);
+      n.m = m; if (m && !anc) matched += n.v;
+      for (const c of n.c) st.push([c, anc || m]);
+    }
+    $('#match').textContent = query ? `${fmtN(matched)} samples (${pct(matched, root.v)}) match` : '';
+    draw();
+  }
+
+  function pick(e) {
+    const b = cv.getBoundingClientRect(), x = e.clientX - b.left, y = e.clientY - b.top;
+    const row = flame ? Math.floor((H - y) / ROW) : Math.floor(y / ROW), list = buckets[row];
+    if (list) for (const r of list) if (x >= r.x * W && x < (r.x + r.w) * W) return r;
+    return null;
+  }
+
+  function showTip(r, e) {
+    const n = r.n; tip.textContent = '';
+    const b = document.createElement('b'); b.textContent = n.n; tip.append(b);
+    const lines = [`${fmtN(n.v)} samples · ${pct(n.v, root.v)} of total`];
+    if (zoom !== root) lines.push(`${pct(n.v, zoom.v)} of current view`);
+    lines.push(`${fmtN(n.s)} self · ${pct(n.s, root.v)}`);
+    for (const l of lines) { const d = document.createElement('div'); d.textContent = l; tip.append(d); }
+    tip.style.display = 'block';
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    tip.style.left = Math.max(4, Math.min(e.clientX + 14, innerWidth - w - 4)) + 'px';
+    tip.style.top = (e.clientY + 18 + h > innerHeight ? e.clientY - h - 10 : e.clientY + 18) + 'px';
+  }
+
+  cv.addEventListener('mousemove', e => {
+    const r = pick(e);
+    if (r !== hover) { hover = r; drawHover(); }
+    if (r) showTip(r, e); else tip.style.display = 'none';
+  });
+  cv.addEventListener('mouseleave', () => { hover = null; drawHover(); tip.style.display = 'none'; });
+  cv.addEventListener('click', () => {
+    if (!hover) return;
+    const n = hover.n; zoom = (n === zoom && zoom.p) ? zoom.p : n;
+    hover = null; tip.style.display = 'none'; crumbs(); draw();
+  });
+  qEl.addEventListener('input', () => setQuery(qEl.value));
+  $('#reset').addEventListener('click', () => { zoom = root; crumbs(); draw(); });
+  $('#invert').addEventListener('click', e => { flame = !flame; e.target.textContent = flame ? 'Flame' : 'Icicle'; draw(); });
+  addEventListener('keydown', e => {
+    if (e.key === '/' && document.activeElement !== qEl) { e.preventDefault(); qEl.focus(); qEl.select(); }
+    else if (e.key === 'Escape') {
+      if (qEl.value) { qEl.value = ''; setQuery(''); } else { zoom = root; crumbs(); draw(); }
+      qEl.blur();
+    }
+  });
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+
+  if (!root.v) { $('#stage').hidden = true; $('#empty').hidden = false; return; }
+  new ResizeObserver(() => { const w = Math.max(200, wrap.clientWidth - 16); if (w !== W) { W = w; draw(); } }).observe(wrap);
+  W = Math.max(200, wrap.clientWidth - 16);
+  crumbs(); draw();
+})();
+</script>
+</body>
+</html>
