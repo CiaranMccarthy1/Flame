@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>pid 1894 · Flame</title>
+<title>Two CPU-bound threads · Flame</title>
 <style>
 :root{--bg:#f7f5f0;--panel:#fff;--fg:#1d1b17;--muted:#74706a;--line:#e3dfd6;--accent:#c2410c;--focus:#c2410c33}
 @media (prefers-color-scheme:dark){:root{--bg:#12110f;--panel:#1a1917;--fg:#ece8df;--muted:#948f84;--line:#2b2925;--accent:#ff8a4c;--focus:#ff8a4c33}}
@@ -45,6 +45,8 @@ aside h2{margin:0;padding:12px 14px 8px;font-size:12px;font-weight:600;letter-sp
 #tip{position:fixed;z-index:10;pointer-events:none;background:var(--fg);color:var(--bg);padding:6px 9px;border-radius:7px;font-size:12px;max-width:min(560px,90vw);display:none;box-shadow:0 4px 18px #0004}
 #tip b{display:block;word-break:break-all;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;margin-bottom:2px}
 footer{padding:0 20px 24px;color:var(--muted);font-size:12px}
+#wait-filters{margin:0 16px 8px;padding:4px 8px;border:1px solid var(--line);border-radius:6px}
+#wait-filters label{display:inline-flex;align-items:center;margin-right:12px}
 #empty{padding:56px 20px;text-align:center;color:var(--muted)}
 kbd{border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:11px}
 </style>
@@ -64,6 +66,7 @@ kbd{border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:11px}
   <button id="invert" title="Flip between flame (root at bottom) and icicle (root at top)">Flame</button>
   <button id="reset">Reset zoom</button>
 </div>
+<fieldset id="wait-filters" hidden><legend>Wait categories</legend></fieldset>
 <div id="crumbs"></div>
 <main>
   <div class="card" id="wrap">
@@ -78,7 +81,7 @@ kbd{border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:11px}
 <footer>Click a frame to zoom (click it again to go up one level) · <kbd>/</kbd> search · <kbd>Esc</kbd> reset · click a hot function to highlight it</footer>
 <div id="tip"></div>
 <script>
-const D = {"title":"pid 1894","meta":{"hz":99,"secs":3.000070328,"threads":2,"paused_pct":10.973474202502095},"tree":{"n":"all","v":594,"c":[{"n":"bench","v":594,"c":[{"n":"[libc.so.6]","v":594,"c":[{"n":"[libc.so.6]","v":594,"c":[{"n":"worker","v":594,"c":[{"n":"spin","v":594}]}]}]}]}]},"hot":[{"n":"spin","s":594,"t":594},{"n":"[libc.so.6]","s":0,"t":594},{"n":"bench","s":0,"t":594},{"n":"worker","s":0,"t":594}]};
+const D = {"title":"Two CPU-bound threads","meta":{"unit":"seconds","mode":"on-cpu","sample_interval":0.010101010101010102,"hz":99,"secs":3.000080458,"threads":2,"paused_pct":0.5204608082547633},"tree":{"n":"all","v":594,"c":[{"n":"[libc.so.6]","v":594,"c":[{"n":"[libc.so.6]","v":594,"c":[{"n":"worker","v":594,"c":[{"n":"spin","v":594}]}]}]}]},"hot":[{"n":"spin","s":594,"t":594},{"n":"[libc.so.6]","s":0,"t":594},{"n":"worker","s":0,"t":594}]};
 (function () {
   const $ = s => document.querySelector(s);
   const cv = $('#cv'), ctx = cv.getContext('2d'), ov = $('#ov'), octx = ov.getContext('2d');
@@ -88,7 +91,17 @@ const D = {"title":"pid 1894","meta":{"hz":99,"secs":3.000070328,"threads":2,"pa
   const pct = (v, t) => { const p = t ? 100 * v / t : 0; return (p < 0.1 && p > 0 ? p.toFixed(3) : p.toFixed(p < 10 ? 2 : 1)) + '%'; };
   const dark = () => matchMedia('(prefers-color-scheme: dark)').matches;
 
-  const root = D.tree;
+  const root = D.tree, total = root.v, m = D.meta || {};
+  const waitRoot = n => n.n.startsWith('[off-cpu: ');
+  const timed = m.unit === 'seconds' && m.sample_interval > 0;
+  const amount = n => {
+    if (!timed) return fmtN(n) + ' samples';
+    const seconds = n * m.sample_interval;
+    return seconds >= 1 ? seconds.toFixed(2) + ' s' : (seconds * 1000).toFixed(1) + ' ms';
+  };
+  const roots = root.c || [];
+  const waits = roots.filter(waitRoot);
+  const off = waits.reduce((sum, n) => sum + n.v, 0);
   $('#title').textContent = D.title;
   document.title = D.title + ' · Flame';
 
@@ -97,16 +110,21 @@ const D = {"title":"pid 1894","meta":{"hz":99,"secs":3.000070328,"threads":2,"pa
     const st = [root]; root.p = null;
     while (st.length) {
       const n = st.pop(); n.c = n.c || []; let s = 0;
-      for (const c of n.c) { c.p = n; s += c.v; st.push(c); }
+      for (const c of n.c) { c.p = n; c.off = n.off || (n === root && waitRoot(c)); s += c.v; st.push(c); }
       n.s = Math.max(0, n.v - s);
     }
   })();
 
   // Header chips.
   (function () {
-    const chips = $('#chips'), m = D.meta || {};
+    const chips = $('#chips');
     const chip = (k, v) => { const s = document.createElement('span'); s.className = 'chip'; s.append(k + ' '); const b = document.createElement('b'); b.textContent = v; s.append(b); chips.append(s); };
-    chip('samples', fmtN(root.v));
+    if (m.mode) chip('mode', m.mode);
+    chip('sampled', amount(total));
+    if (m.mode === 'wall' || waits.length && off < total) {
+      chip('on-CPU', amount(total - off) + ' · ' + pct(total - off, total));
+      chip('off-CPU', amount(off) + ' · ' + pct(off, total));
+    }
     if (m.secs != null) chip('duration', m.secs.toFixed(1) + 's');
     if (m.hz) chip('rate', m.hz + ' Hz');
     if (m.threads) chip('threads', m.threads);
@@ -118,8 +136,8 @@ const D = {"title":"pid 1894","meta":{"hz":99,"secs":3.000070328,"threads":2,"pa
     const body = $('#hot tbody'), max = Math.max(1, ...D.hot.map(h => h.s));
     for (const h of D.hot.slice(0, 40)) {
       const tr = document.createElement('tr');
-      const a = document.createElement('td'); a.className = 'num'; a.textContent = pct(h.s, root.v);
-      const b = document.createElement('td'); b.className = 'num'; b.textContent = pct(h.t, root.v);
+      const a = document.createElement('td'); a.className = 'num'; a.textContent = timed ? amount(h.s) + ' · ' + pct(h.s, total) : pct(h.s, total);
+      const b = document.createElement('td'); b.className = 'num'; b.textContent = timed ? amount(h.t) + ' · ' + pct(h.t, total) : pct(h.t, total);
       const c = document.createElement('td'); c.className = 'fn'; c.textContent = h.n; c.title = h.n;
       a.style.background = `linear-gradient(90deg, var(--focus) ${(100 * h.s / max).toFixed(1)}%, transparent 0)`;
       tr.append(a, b, c);
@@ -131,10 +149,13 @@ const D = {"title":"pid 1894","meta":{"hz":99,"secs":3.000070328,"threads":2,"pa
   let flame = true, zoom = root, W = 0, H = 0, rects = [], buckets = [], maxD = 0, hover = null, query = null;
   const colorCache = new Map();
   function hash(s) { let x = 5381; for (let i = 0; i < s.length; i++) x = ((x << 5) + x + s.charCodeAt(i)) | 0; return x >>> 0; }
-  function color(name, d) {
-    const k = (d ? 'd' : 'l') + name; let c = colorCache.get(k);
+  function color(name, d, off) {
+    const k = (d ? 'd' : 'l') + (off ? 'c' : 'w') + name; let c = colorCache.get(k);
     if (c) return c;
-    if (name[0] === '[') c = d ? 'hsl(30 6% 46%)' : 'hsl(36 8% 78%)';
+    if (off) {
+      const h = hash(name);
+      c = `hsl(${170 + h % 54} ${55 + ((h >>> 10) % 21)}% ${(d ? 51 : 65) + ((h >>> 15) % 10)}%)`;
+    } else if (name[0] === '[' && name !== '[on-cpu]') c = d ? 'hsl(30 6% 46%)' : 'hsl(36 8% 78%)';
     else {
       const h = hash(name);
       c = `hsl(${(6 + (h % 1000) / 1000 * 46).toFixed(0)} ${72 + ((h >>> 10) % 20)}% ${(d ? 52 : 60) + ((h >>> 15) % 10)}%)`;
@@ -144,7 +165,7 @@ const D = {"title":"pid 1894","meta":{"hz":99,"secs":3.000070328,"threads":2,"pa
 
   function layout() {
     rects = []; buckets = []; maxD = 0;
-    const st = [[zoom, 0, 1, 0]];
+    const st = zoom.v ? [[zoom, 0, 1, 0]] : [];
     while (st.length) {
       const [n, x, w, d] = st.pop();
       const r = { n, x, w, d };
@@ -167,7 +188,7 @@ const D = {"title":"pid 1894","meta":{"hz":99,"secs":3.000070328,"threads":2,"pa
     for (const r of rects) {
       const n = r.n, px = r.x * W, pw = r.w * W, y = flame ? H - (r.d + 1) * ROW : r.d * ROW;
       ctx.globalAlpha = query && !n.m ? 0.28 : 1;
-      ctx.fillStyle = n.m ? hit : color(n.n, d);
+      ctx.fillStyle = n.m ? hit : color(n.n, d, n.off);
       ctx.fillRect(px + 0.5, y + 0.5, Math.max(pw - 1, 0.5), ROW - 1);
       if (pw > cw * 3) {
         const max = Math.floor((pw - 6) / cw); let t = n.n;
@@ -207,7 +228,7 @@ const D = {"title":"pid 1894","meta":{"hz":99,"secs":3.000070328,"threads":2,"pa
       n.m = m; if (m && !anc) matched += n.v;
       for (const c of n.c) st.push([c, anc || m]);
     }
-    $('#match').textContent = query ? `${fmtN(matched)} samples (${pct(matched, root.v)}) match` : '';
+    $('#match').textContent = query ? `${amount(matched)} (${pct(matched, total)}) match` : '';
     draw();
   }
 
@@ -221,9 +242,9 @@ const D = {"title":"pid 1894","meta":{"hz":99,"secs":3.000070328,"threads":2,"pa
   function showTip(r, e) {
     const n = r.n; tip.textContent = '';
     const b = document.createElement('b'); b.textContent = n.n; tip.append(b);
-    const lines = [`${fmtN(n.v)} samples · ${pct(n.v, root.v)} of total`];
+    const lines = [`${amount(n.v)} · ${pct(n.v, total)} of total`];
     if (zoom !== root) lines.push(`${pct(n.v, zoom.v)} of current view`);
-    lines.push(`${fmtN(n.s)} self · ${pct(n.s, root.v)}`);
+    lines.push(`${amount(n.s)} self · ${pct(n.s, total)}`);
     for (const l of lines) { const d = document.createElement('div'); d.textContent = l; tip.append(d); }
     tip.style.display = 'block';
     const w = tip.offsetWidth, h = tip.offsetHeight;
@@ -253,6 +274,27 @@ const D = {"title":"pid 1894","meta":{"hz":99,"secs":3.000070328,"threads":2,"pa
     }
   });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+
+  if (waits.length) {
+    const filters = $('#wait-filters'), hidden = new Set();
+    filters.hidden = false;
+    for (const n of waits) {
+      const label = document.createElement('label');
+      const check = document.createElement('input');
+      check.type = 'checkbox'; check.checked = true;
+      label.append(check, n.n.slice(10, -1)); filters.append(label);
+      check.addEventListener('change', () => {
+        if (check.checked) hidden.delete(n); else hidden.add(n);
+        root.c = roots.filter(r => !hidden.has(r));
+        root.v = root.c.reduce((sum, r) => sum + r.v, 0);
+        zoom = root; hover = null; tip.style.display = 'none';
+        $('#stage').hidden = !root.v;
+        $('#empty').hidden = !!root.v;
+        $('#empty').textContent = 'No wait categories are visible.';
+        crumbs(); setQuery(qEl.value);
+      });
+    }
+  }
 
   if (!root.v) { $('#stage').hidden = true; $('#empty').hidden = false; return; }
   new ResizeObserver(() => { const w = Math.max(200, wrap.clientWidth - 16); if (w !== W) { W = w; draw(); } }).observe(wrap);

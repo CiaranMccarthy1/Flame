@@ -8,6 +8,7 @@
 //! main;parse;alloc 7
 //! ```
 
+use crate::Mode;
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -97,11 +98,24 @@ impl Profile {
     /// Build the call tree. Branches holding less than `min_frac` of all samples are
     /// dropped (their time stays attributed to the parent as self time), which keeps
     /// the HTML small without hiding anything visible at normal zoom levels.
-    pub fn tree(&self, min_frac: f64) -> Node {
+    pub fn tree(&self, min_frac: f64, mode: Option<Mode>) -> Node {
+        let has_waits = self
+            .stacks
+            .keys()
+            .any(|stack| wait_category(stack).is_some());
         let mut root = Builder::default();
         for (stack, &n) in &self.stacks {
             let mut cur = &mut root;
             cur.v += n;
+            let tag = wait_category(stack)
+                .map(|wait| format!("[off-cpu: {wait}]"))
+                .or_else(|| {
+                    (has_waits || mode == Some(Mode::Wall)).then(|| "[on-cpu]".to_string())
+                });
+            if let Some(tag) = tag {
+                cur = cur.kids.entry(tag).or_default();
+                cur.v += n;
+            }
             for f in stack.split(';') {
                 cur = cur.kids.entry(f.to_string()).or_default();
                 cur.v += n;
@@ -109,6 +123,19 @@ impl Profile {
         }
         let min = (min_frac * self.total as f64).ceil() as u64;
         convert(root, "all".to_string(), min)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn wait_totals(&self) -> Vec<(&str, u64)> {
+        let mut totals: HashMap<&str, u64> = HashMap::new();
+        for (stack, &count) in &self.stacks {
+            if let Some(wait) = wait_category(stack) {
+                *totals.entry(wait).or_default() += count;
+            }
+        }
+        let mut totals: Vec<_> = totals.into_iter().collect();
+        totals.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        totals
     }
 
     pub fn hot(&self) -> Vec<Hot> {
@@ -152,11 +179,19 @@ impl Profile {
     }
 }
 
+fn wait_category(stack: &str) -> Option<&str> {
+    stack
+        .rsplit(';')
+        .next()?
+        .strip_prefix("[off-cpu: ")?
+        .strip_suffix(']')
+}
+
 fn convert(b: Builder, name: String, min: u64) -> Node {
     let c = b
         .kids
         .into_iter()
-        .filter(|(_, k)| k.v >= min)
+        .filter(|(name, k)| k.v >= min || name == "[on-cpu]" || name.starts_with("[off-cpu: "))
         .map(|(n, k)| convert(k, n, min))
         .collect();
     Node { n: name, v: b.v, c }
@@ -203,7 +238,7 @@ mod tests {
 
     #[test]
     fn tree_values_add_up() {
-        let t = p("a;b 3\na;c 1\nd 6\n").tree(0.0);
+        let t = p("a;b 3\na;c 1\nd 6\n").tree(0.0, None);
         assert_eq!(t.v, 10);
         let a = t.c.iter().find(|n| n.n == "a").unwrap();
         assert_eq!(a.v, 4);
@@ -212,7 +247,7 @@ mod tests {
 
     #[test]
     fn tree_prunes_tiny_branches() {
-        let t = p("a 999\nb 1\n").tree(0.01);
+        let t = p("a 999\nb 1\n").tree(0.01, None);
         assert_eq!(t.c.len(), 1);
         assert_eq!(t.v, 1000);
     }

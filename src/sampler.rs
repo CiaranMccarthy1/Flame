@@ -1,15 +1,14 @@
 //! Stack sampler built on `ptrace(2)` (Linux, x86_64).
 //!
 //! How a sample is taken:
-//!   1. `PTRACE_SEIZE` every thread once (does not stop it).
-//!   2. Every tick (1/hz s) look at each thread's scheduler state in `/proc`. By default only
-//!      threads in state `R` (on-CPU / runnable) are sampled, so idle threads cost nothing.
-//!   3. `PTRACE_INTERRUPT` those threads, read the registers plus a copy of the top of the
-//!      stack, and `PTRACE_CONT` them again immediately.
-//!   4. Unwinding (DWARF CFI) and symbolization happen *after* the thread is running again.
+//!   1. Read scheduler state from `/proc` each tick.
+//!   2. For runnable threads, seize and interrupt, snapshot registers and stack, then detach.
+//!   3. For blocked threads, snapshot from procfs without stopping them.
+//!   4. Unwind with DWARF CFI after taking the snapshot.
 //!
 //! The time each thread spends stopped is measured and reported as the profiler's overhead.
 
+use crate::Mode;
 use crate::symbols::{Cut, Resolver};
 use anyhow::{Result, anyhow, bail};
 use libc::{c_int, c_long, c_void, pid_t};
@@ -18,16 +17,15 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const PTRACE_TRACEME: u32 = 0;
-const PTRACE_CONT: u32 = 7;
 const PTRACE_DETACH: u32 = 17;
 const PTRACE_GETREGSET: u32 = 0x4204;
 const PTRACE_SEIZE: u32 = 0x4206;
 const PTRACE_INTERRUPT: u32 = 0x4207;
-const PTRACE_LISTEN: u32 = 0x4208;
 const PTRACE_EVENT_STOP: c_int = 128;
 const NT_PRSTATUS: usize = 1;
 
@@ -52,17 +50,28 @@ pub fn install_signal_handlers() {
 pub struct Options {
     pub hz: u32,
     pub duration: Option<Duration>,
-    /// Sample threads that are blocked/sleeping too (wall-clock profile) instead of on-CPU only.
-    pub all_states: bool,
+    pub mode: Mode,
+    pub exclude_wait: Vec<String>,
+    pub min_wait: Duration,
     /// Prefix every stack with the thread's name.
     pub per_thread: bool,
     pub max_depth: usize,
 }
 
+#[derive(Hash, PartialEq, Eq)]
+pub struct Stack {
+    pub thread: String,
+    /// Leaf-first lookup addresses.
+    pub frames: Vec<u64>,
+    pub wait: Option<String>,
+    cut: bool,
+}
+
 #[derive(Default)]
 pub struct Raw {
-    /// (thread name or "", leaf-first lookup addresses) -> samples
-    pub stacks: HashMap<(String, Vec<u64>), u64>,
+    pub stacks: HashMap<Rc<Stack>, u64>,
+    pub wait_info_unavailable: bool,
+    pub cpu_samples: u64,
     pub samples: u64,
     /// samples where unwinding could not get past the leaf frame
     pub shallow: u64,
@@ -73,7 +82,6 @@ pub struct Raw {
     pub wall: Duration,
     /// sampling rounds actually run (compare with `hz * wall` to detect falling behind)
     pub ticks: u64,
-    pub threads_seen: HashSet<pid_t>,
     /// threads that produced at least one sample
     pub sampled: HashSet<pid_t>,
     pub exit_status: Option<c_int>,
@@ -193,21 +201,6 @@ fn wait_tid(tid: pid_t, timeout: Duration) -> Wait {
     }
 }
 
-/// Wait for the stop requested with PTRACE_INTERRUPT, forwarding any real signals that
-/// arrive first.
-fn stop_thread(tid: pid_t, timeout: Duration) -> Wait {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match wait_tid(tid, left) {
-            Wait::Signal(s) => {
-                ptrace(PTRACE_CONT, tid, 0, s as usize);
-            }
-            other => return other,
-        }
-    }
-}
-
 /// (ip, sp, bp) of a stopped thread.
 #[cfg(target_arch = "x86_64")]
 fn get_regs(tid: pid_t) -> Option<(u64, u64, u64)> {
@@ -235,43 +228,202 @@ fn get_regs(_tid: pid_t) -> Option<(u64, u64, u64)> {
     None
 }
 
-fn list_threads(pid: pid_t) -> Option<Vec<(pid_t, char)>> {
-    let rd = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
-    let mut v = Vec::new();
-    for e in rd.flatten() {
-        let Some(tid) = e.file_name().to_str().and_then(|s| s.parse::<pid_t>().ok()) else {
-            continue;
-        };
-        v.push((tid, thread_state(pid, tid).unwrap_or('?')));
-    }
-    Some(v)
+fn read_proc<'a>(file: &File, buf: &'a mut [u8]) -> std::io::Result<&'a str> {
+    let n = file.read_at(buf, 0)?;
+    Ok(std::str::from_utf8(&buf[..n]).unwrap_or(""))
 }
 
-fn thread_state(pid: pid_t, tid: pid_t) -> Option<char> {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")).ok()?;
-    let i = s.rfind(')')?;
-    s[i + 1..].trim_start().chars().next()
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Syscall {
+    number: i64,
+    pc: u64,
+    sp: u64,
+}
+
+fn parse_syscall(text: &str) -> Option<Syscall> {
+    let mut fields = text.split_whitespace();
+    let number = fields.next()?.parse().ok()?;
+    // Outside a syscall the kernel prints "-1 SP PC", without the six arguments.
+    if number != -1 {
+        fields.nth(5)?;
+    }
+    let hex = |s: &str| u64::from_str_radix(s.strip_prefix("0x")?, 16).ok();
+    Some(Syscall {
+        number,
+        sp: hex(fields.next()?)?,
+        pc: hex(fields.next()?)?,
+    })
+}
+
+#[derive(Default)]
+struct WaitAge(Option<((i64, u64), Instant)>);
+
+impl WaitAge {
+    fn eligible(&mut self, call: Option<Syscall>, now: Instant, minimum: Duration) -> bool {
+        let key = call
+            .filter(|call| call.number >= 0)
+            .map(|call| (call.number, call.pc));
+        if self.0.map(|(key, _)| key) != key {
+            self.0 = key.map(|key| (key, now));
+        }
+        minimum.is_zero() || self.0.is_some_and(|(_, since)| now - since >= minimum)
+    }
+}
+
+fn excluded(category: &str, names: &[String]) -> bool {
+    names.iter().any(|name| name.trim() == category)
 }
 
 struct Thr {
-    /// A PTRACE_INTERRUPT is outstanding / the thread may be in a stop we haven't resumed.
     pending: bool,
     name: Option<String>,
+    state: char,
+    seen: u64,
+    stat: File,
+    syscall: Option<File>,
+    wchan: Option<File>,
+    age: WaitAge,
+    cached: Option<(Syscall, char, Option<Rc<Stack>>)>,
+}
+
+impl Thr {
+    fn open(pid: pid_t, tid: pid_t, track_waits: bool) -> Option<Self> {
+        let path = format!("/proc/{pid}/task/{tid}");
+        Some(Self {
+            pending: false,
+            name: None,
+            state: '?',
+            seen: 0,
+            stat: File::open(format!("{path}/stat")).ok()?,
+            syscall: track_waits
+                .then(|| File::open(format!("{path}/syscall")).ok())
+                .flatten(),
+            wchan: track_waits
+                .then(|| File::open(format!("{path}/wchan")).ok())
+                .flatten(),
+            age: WaitAge::default(),
+            cached: None,
+        })
+    }
+
+    fn name(&mut self, pid: pid_t, tid: pid_t, per_thread: bool) -> String {
+        if !per_thread {
+            return String::new();
+        }
+        self.name
+            .get_or_insert_with(|| {
+                std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))
+                    .map(|s| s.trim().replace(';', "_"))
+                    .unwrap_or_else(|_| format!("tid-{tid}"))
+            })
+            .clone()
+    }
+}
+
+impl Raw {
+    fn add(&mut self, tid: pid_t, sample: Rc<Stack>) {
+        self.samples += 1;
+        self.sampled.insert(tid);
+        self.cpu_samples += u64::from(sample.wait.is_none());
+        self.shallow += u64::from(sample.frames.len() <= 1);
+        self.truncated += u64::from(sample.cut);
+        *self.stacks.entry(sample).or_default() += 1;
+    }
+}
+
+fn wait_sample(
+    t: &mut Thr,
+    thread: (pid_t, pid_t),
+    now: Instant,
+    opts: &Options,
+    unavailable: &mut bool,
+    snapshot: impl FnOnce(Option<Syscall>, String, String) -> Rc<Stack>,
+) -> Option<Rc<Stack>> {
+    let mut buf = [0; 256];
+    let status = t.syscall.as_ref().and_then(|f| read_proc(f, &mut buf).ok());
+    if status.is_some_and(|s| s.trim() == "running") {
+        t.age = WaitAge::default();
+        t.cached = None;
+        return None;
+    }
+    let call = status.and_then(parse_syscall);
+    *unavailable |= status.is_none();
+    if t.cached
+        .as_ref()
+        .is_some_and(|(old, state, _)| Some(*old) != call || *state != t.state)
+    {
+        t.cached = None;
+    }
+    if !t.age.eligible(call, now, opts.min_wait) {
+        return None;
+    }
+    if let Some((_, _, sample)) = &t.cached {
+        return sample.clone();
+    }
+    let category = match (t.state, call.filter(|call| call.number >= 0)) {
+        ('D', _) => "disk (D)".into(),
+        (_, Some(call)) => crate::syscalls::name(call.number)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("syscall_{}", call.number)),
+        _ => {
+            let channel = t
+                .wchan
+                .as_ref()
+                .and_then(|f| read_proc(f, &mut buf).ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "0");
+            *unavailable |= channel.is_none();
+            channel.unwrap_or("blocked").replace(';', "_")
+        }
+    };
+    let sample = (!excluded(&category, &opts.exclude_wait))
+        .then(|| snapshot(call, category, t.name(thread.0, thread.1, opts.per_thread)));
+    t.cached = call.map(|call| (call, t.state, sample.clone()));
+    sample
+}
+
+fn unwind_snapshot(
+    resolver: &mut Resolver,
+    (ip, sp, bp): (u64, u64, u64),
+    stack: &[u8],
+    max_depth: usize,
+) -> (Vec<u64>, bool) {
+    let (frames, cut) = resolver.unwind(ip, sp, bp, stack, max_depth);
+    (
+        frames,
+        cut == Cut::Depth || (cut == Cut::Dump && stack.len() == STACK_DUMP),
+    )
+}
+
+fn detach(tid: pid_t, wait: Wait) -> Option<c_int> {
+    match wait {
+        Wait::Interrupt | Wait::Group | Wait::Other => ptrace(PTRACE_DETACH, tid, 0, 0),
+        Wait::Signal(s) => ptrace(PTRACE_DETACH, tid, 0, s as usize),
+        Wait::Gone(s) => return Some(s),
+        Wait::Timeout => return None,
+    };
+    Some(-1)
 }
 
 pub fn run(pid: pid_t, opts: &Options, resolver: &mut Resolver) -> Result<Raw> {
-    let mem = File::open(format!("/proc/{pid}/mem"))
-        .map_err(|e| anyhow!("cannot open /proc/{pid}/mem: {e}"))?;
+    let mem = match File::open(format!("/proc/{pid}/mem")) {
+        Ok(file) => Some(file),
+        Err(_) if opts.mode == Mode::OffCpu => None,
+        Err(e) => bail!("cannot open /proc/{pid}/mem: {e}"),
+    };
     let mut stack = vec![0u8; STACK_DUMP];
     let mut threads: HashMap<pid_t, Thr> = HashMap::new();
-    let mut raw = Raw::default();
+    let mut raw = Raw {
+        wait_info_unavailable: mem.is_none(),
+        ..Raw::default()
+    };
     let interval = Duration::from_secs_f64(1.0 / opts.hz as f64);
     let start = Instant::now();
     let mut next = start;
-    let mut first = true;
-    // Re-read the memory map often at first (the dynamic loader is still mapping libraries),
-    // then every 250ms to catch dlopen().
     let mut last_refresh = start;
+    let task_dir = format!("/proc/{pid}/task");
+    let track_waits = opts.mode != Mode::OnCpu;
+    let mut targets = Vec::new();
 
     loop {
         if STOP.load(Ordering::SeqCst) {
@@ -282,142 +434,172 @@ pub fn run(pid: pid_t, opts: &Options, resolver: &mut Resolver) -> Result<Raw> {
             raw.timed_out = true;
             break;
         }
-        if elapsed < Duration::from_secs(1) || last_refresh.elapsed() > Duration::from_millis(250) {
+        // Catch libraries added by the dynamic loader or dlopen().
+        if raw.ticks < 3 || last_refresh.elapsed() > Duration::from_millis(250) {
             resolver.refresh();
             last_refresh = Instant::now();
         }
 
-        let Some(list) = list_threads(pid) else { break };
-        if list.iter().all(|(_, s)| matches!(s, 'Z' | 'X')) {
+        let Ok(entries) = std::fs::read_dir(&task_dir) else {
             break;
-        }
+        };
         raw.ticks += 1;
-
-        // Attach to new threads, forget exited ones.
-        for (tid, st) in &list {
-            if threads.contains_key(tid) || matches!(st, 'Z' | 'X') {
-                continue;
-            }
-            if ptrace(PTRACE_SEIZE, *tid, 0, 0) == 0 {
-                threads.insert(
-                    *tid,
-                    Thr {
-                        pending: false,
-                        name: None,
-                    },
-                );
-                raw.threads_seen.insert(*tid);
-            } else if *tid == pid && first {
-                let e = std::io::Error::last_os_error();
-                if e.raw_os_error() == Some(libc::ESRCH) {
-                    bail!("process {pid} exited before sampling began");
-                }
-                bail!(
-                    "ptrace(SEIZE, {pid}) failed: {e}\n\
-                     hint: profile your own child with `flame record -- <cmd>`, run as root, or set \
-                     /proc/sys/kernel/yama/ptrace_scope to 0"
-                );
-            }
-        }
-        first = false;
-        let alive: HashSet<pid_t> = list.iter().map(|(t, _)| *t).collect();
-        threads.retain(|t, _| alive.contains(t));
-
-        // Phase 1: ask the threads we want to sample to stop.
-        let mut targets: Vec<(pid_t, Instant)> = Vec::new();
-        let mut gone: Vec<(pid_t, c_int)> = Vec::new();
-        for (tid, st) in &list {
-            let Some(t) = threads.get_mut(tid) else {
+        for entry in entries.flatten() {
+            let Some(tid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<pid_t>().ok())
+            else {
                 continue;
             };
+            let t = match threads.entry(tid) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let Some(t) = Thr::open(pid, tid, track_waits) else {
+                        continue;
+                    };
+                    e.insert(t)
+                }
+            };
+            t.seen = raw.ticks;
+        }
+        threads.retain(|_, t| t.seen == raw.ticks || t.pending);
+
+        // Seize runnable threads only for this sample. Interrupt immediately after reading
+        // their state to narrow the race with a thread entering a blocking syscall.
+        let mut stat = [0; 1024];
+        for (&tid, t) in &mut threads {
+            t.state = read_proc(&t.stat, &mut stat)
+                .ok()
+                .and_then(|s| s.rsplit_once(')'))
+                .and_then(|(_, tail)| tail.trim_start().chars().next())
+                .unwrap_or('?');
             if t.pending {
-                // Finish off a stop left over from an earlier tick.
-                match wait_tid(*tid, Duration::ZERO) {
-                    Wait::Interrupt | Wait::Other => {
-                        ptrace(PTRACE_CONT, *tid, 0, 0);
-                        t.pending = false;
-                    }
-                    Wait::Group => {
-                        ptrace(PTRACE_LISTEN, *tid, 0, 0);
-                    }
-                    Wait::Signal(s) => {
-                        ptrace(PTRACE_CONT, *tid, 0, s as usize);
-                    }
-                    Wait::Gone(s) => gone.push((*tid, s)),
-                    Wait::Timeout => {}
-                }
-                continue;
-            }
-            if matches!(st, 'Z' | 'X' | 'T' | 't') {
-                continue;
-            }
-            if !opts.all_states && *st != 'R' {
-                continue;
-            }
-            if ptrace(PTRACE_INTERRUPT, *tid, 0, 0) == 0 {
-                t.pending = true;
-                targets.push((*tid, Instant::now()));
-            }
-        }
-
-        // Phase 2: snapshot each stopped thread, let it run again, then unwind the snapshot.
-        for (tid, t0) in targets {
-            match stop_thread(tid, Duration::from_millis(25)) {
-                Wait::Interrupt => {
-                    let snap = get_regs(tid).map(|(ip, sp, bp)| {
-                        let n = mem.read_at(&mut stack, sp).unwrap_or(0);
-                        (ip, sp, bp, n)
-                    });
-                    ptrace(PTRACE_CONT, tid, 0, 0);
-                    raw.paused += t0.elapsed();
-                    let Some(t) = threads.get_mut(&tid) else {
-                        continue;
-                    };
+                if let Some(status) = detach(tid, wait_tid(tid, Duration::ZERO)) {
                     t.pending = false;
-                    let Some((ip, sp, bp, n)) = snap else {
-                        raw.failed += 1;
-                        continue;
-                    };
-                    let (frames, cut) = resolver.unwind(ip, sp, bp, &stack[..n], opts.max_depth);
-                    raw.samples += 1;
-                    raw.sampled.insert(tid);
-                    if frames.len() <= 1 {
-                        raw.shallow += 1;
-                    }
-                    if cut == Cut::Depth || (cut == Cut::Dump && n == STACK_DUMP) {
-                        raw.truncated += 1;
-                    }
-                    let name = if opts.per_thread {
-                        t.name
-                            .get_or_insert_with(|| {
-                                std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))
-                                    .map(|s| s.trim().replace(';', "_"))
-                                    .unwrap_or_else(|_| format!("tid-{tid}"))
-                            })
-                            .clone()
-                    } else {
-                        String::new()
-                    };
-                    *raw.stacks.entry((name, frames)).or_insert(0) += 1;
-                }
-                Wait::Group => {
-                    ptrace(PTRACE_LISTEN, tid, 0, 0);
-                }
-                Wait::Other => {
-                    ptrace(PTRACE_CONT, tid, 0, 0);
-                    if let Some(t) = threads.get_mut(&tid) {
-                        t.pending = false;
+                    if tid == pid && status != -1 {
+                        raw.exit_status = Some(status);
                     }
                 }
-                Wait::Gone(s) => gone.push((tid, s)),
-                Wait::Timeout | Wait::Signal(_) => raw.timeouts += 1,
+                continue;
+            }
+            if opts.mode == Mode::OffCpu || t.pending || t.state != 'R' {
+                continue;
+            }
+            if ptrace(PTRACE_SEIZE, tid, 0, 0) < 0 {
+                let e = std::io::Error::last_os_error();
+                if tid == pid && e.raw_os_error() != Some(libc::ESRCH) {
+                    bail!(
+                        "ptrace(SEIZE, {pid}) failed: {e}; profile your own child with flame record -- <cmd>"
+                    );
+                }
+                continue;
+            }
+            let started = Instant::now();
+            let requested = ptrace(PTRACE_INTERRUPT, tid, 0, 0) == 0;
+            t.pending = true;
+            targets.push((tid, started, requested));
+        }
+
+        for (tid, started, requested) in targets.drain(..) {
+            let outcome = wait_tid(
+                tid,
+                if requested {
+                    Duration::from_millis(25)
+                } else {
+                    Duration::ZERO
+                },
+            );
+            let snap = if matches!(outcome, Wait::Interrupt) {
+                get_regs(tid).map(|(ip, sp, bp)| {
+                    let n = mem
+                        .as_ref()
+                        .and_then(|f| f.read_at(&mut stack, sp).ok())
+                        .unwrap_or(0);
+                    (ip, sp, bp, n)
+                })
+            } else {
+                None
+            };
+            let t = threads.get_mut(&tid).unwrap();
+            let interrupted = matches!(outcome, Wait::Interrupt);
+            if let Some(status) = detach(tid, outcome) {
+                t.pending = false;
+                if tid == pid && status != -1 {
+                    raw.exit_status = Some(status);
+                }
+            } else {
+                raw.timeouts += 1;
+            }
+            if let Some((ip, sp, bp, n)) = snap {
+                raw.paused += started.elapsed();
+                let (frames, cut) =
+                    unwind_snapshot(resolver, (ip, sp, bp), &stack[..n], opts.max_depth);
+                raw.add(
+                    tid,
+                    Rc::new(Stack {
+                        thread: t.name(pid, tid, opts.per_thread),
+                        frames,
+                        wait: None,
+                        cut,
+                    }),
+                );
+            } else if interrupted {
+                raw.paused += started.elapsed();
+                raw.failed += 1;
             }
         }
 
-        for (tid, st) in gone {
-            threads.remove(&tid);
-            if tid == pid && st != -1 {
-                raw.exit_status = Some(st);
+        if threads
+            .values()
+            .all(|t| matches!(t.state, 'Z' | 'X' | '?') && !t.pending)
+        {
+            break;
+        }
+
+        let now = Instant::now();
+        for (&tid, t) in &mut threads {
+            if track_waits && !t.pending && matches!(t.state, 'S' | 'D') {
+                // PTRACE_INTERRUPT can restart in-flight syscalls. Read sleepers without stopping
+                // them, including at teardown. Procfs gives no rbp, so rbp-based CFA can stop CFI.
+                let sample = wait_sample(
+                    t,
+                    (pid, tid),
+                    now,
+                    opts,
+                    &mut raw.wait_info_unavailable,
+                    |call, wait, thread| {
+                        let (frames, cut) = call
+                            .filter(|call| call.pc != 0 && call.sp != 0)
+                            .map_or_else(
+                                || (Vec::new(), false),
+                                |call| {
+                                    let n = mem
+                                        .as_ref()
+                                        .and_then(|f| f.read_at(&mut stack, call.sp).ok())
+                                        .unwrap_or(0);
+                                    unwind_snapshot(
+                                        resolver,
+                                        (call.pc, call.sp, 0),
+                                        &stack[..n],
+                                        opts.max_depth,
+                                    )
+                                },
+                            );
+                        Rc::new(Stack {
+                            thread,
+                            frames,
+                            wait: Some(wait),
+                            cut,
+                        })
+                    },
+                );
+                if let Some(sample) = sample {
+                    raw.add(tid, sample);
+                }
+            } else {
+                t.age = WaitAge::default();
+                t.cached = None;
             }
         }
 
@@ -431,16 +613,66 @@ pub fn run(pid: pid_t, opts: &Options, resolver: &mut Resolver) -> Result<Raw> {
     }
 
     raw.wall = start.elapsed();
-
-    // Let everything go.
-    for (tid, t) in &threads {
-        if !t.pending {
-            ptrace(PTRACE_INTERRUPT, *tid, 0, 0);
+    for (&tid, t) in &threads {
+        if t.pending
+            && let Some(status) = detach(tid, wait_tid(tid, Duration::from_millis(50)))
+            && tid == pid
+            && status != -1
+        {
+            raw.exit_status = Some(status);
         }
-        if matches!(stop_thread(*tid, Duration::from_millis(50)), Wait::Gone(_)) {
-            continue;
-        }
-        ptrace(PTRACE_DETACH, *tid, 0, 0);
     }
     Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimum_wait_tracks_syscall_and_pc_but_not_sp() {
+        let call = Syscall {
+            number: 0,
+            pc: 12,
+            sp: 24,
+        };
+        let start = Instant::now();
+        let minimum = Duration::from_millis(10);
+        let mut age = WaitAge::default();
+        assert!(!age.eligible(Some(call), start, minimum));
+        assert!(!age.eligible(Some(call), start + minimum / 2, minimum));
+        assert!(age.eligible(Some(Syscall { sp: 48, ..call }), start + minimum, minimum));
+        assert!(!age.eligible(Some(Syscall { pc: 13, ..call }), start + minimum, minimum));
+        assert!(!age.eligible(
+            Some(Syscall {
+                number: 1,
+                pc: 13,
+                ..call
+            }),
+            start + minimum * 2,
+            minimum
+        ));
+        assert!(!age.eligible(None, start + minimum * 3, minimum));
+    }
+
+    #[test]
+    fn excludes_exact_wait_categories() {
+        let names = [" futex".into(), "epoll_wait".into()];
+        assert!(excluded("futex", &names));
+        assert!(excluded("epoll_wait", &names));
+        assert!(!excluded("futex_wait", &names));
+        assert!(!excluded("read", &names));
+    }
+
+    #[test]
+    fn reads_syscall_registers() {
+        let call = parse_syscall(
+            "0 0x3 0x99 0x1 0x0 0x0 0x0 0x20 0x30
+",
+        )
+        .unwrap();
+        assert_eq!((call.number, call.sp, call.pc), (0, 0x20, 0x30));
+        assert_eq!(parse_syscall("-1 0x20 0x30").unwrap().number, -1);
+        assert!(parse_syscall("running").is_none());
+    }
 }

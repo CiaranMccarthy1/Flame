@@ -7,6 +7,9 @@ const TEMPLATE: &str = include_str!("template.html");
 
 #[derive(Serialize, Default, Debug)]
 pub struct Meta {
+    pub unit: Option<&'static str>,
+    pub mode: Option<crate::Mode>,
+    pub sample_interval: Option<f64>,
     pub hz: Option<u32>,
     pub secs: Option<f64>,
     pub threads: Option<usize>,
@@ -33,7 +36,7 @@ pub fn html(profile: &Profile, title: &str, meta: &Meta, min_frac: f64) -> Strin
     let payload = Payload {
         title,
         meta,
-        tree: profile.tree(min_frac),
+        tree: profile.tree(min_frac, meta.mode),
         hot: profile.hot().into_iter().take(60).collect(),
     };
     let json = serde_json::to_string(&payload).expect("profile is always serializable");

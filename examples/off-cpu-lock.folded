@@ -1,0 +1,3 @@
+[libc.so.6];[libc.so.6];[off-cpu: futex] 1
+[libc.so.6];waiter;lock_wait;syscall;[off-cpu: futex] 99
+_start;__libc_start_main;[libc.so.6];main;sleep_ms.constprop.0;syscall;[off-cpu: nanosleep] 99

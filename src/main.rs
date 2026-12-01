@@ -6,9 +6,11 @@ mod render;
 mod sampler;
 #[cfg(target_os = "linux")]
 mod symbols;
+#[cfg(target_os = "linux")]
+mod syscalls;
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use profile::Profile;
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
@@ -39,6 +41,14 @@ enum Cmd {
     Top(TopArgs),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Mode {
+    OnCpu,
+    OffCpu,
+    Wall,
+}
+
 #[derive(Args)]
 struct RecordArgs {
     /// Attach to a running process
@@ -59,9 +69,17 @@ struct RecordArgs {
     /// Title shown in the report
     #[arg(long)]
     title: Option<String>,
-    /// Sample blocked/sleeping threads too (wall-clock profile) instead of on-CPU only
-    #[arg(long)]
+    /// Sample runnable threads, blocked threads, or both
+    #[arg(long, value_enum, default_value = "on-cpu")]
+    mode: Mode,
+    #[arg(long, hide = true, conflicts_with = "mode")]
     all_states: bool,
+    /// Exclude comma-separated off-CPU wait categories
+    #[arg(long, value_delimiter = ',')]
+    exclude_wait: Vec<String>,
+    /// Ignore off-CPU waits until observed for this many milliseconds
+    #[arg(long, default_value_t = 0)]
+    min_wait_ms: u64,
     /// Start every stack with the thread name
     #[arg(long)]
     per_thread: bool,
@@ -188,17 +206,20 @@ fn record(a: RecordArgs) -> Result<ExitCode> {
     let mut resolver = symbols::Resolver::new(pid);
     resolver.refresh();
 
+    let mode = if a.all_states { Mode::Wall } else { a.mode };
     let opts = sampler::Options {
         hz: a.freq,
         duration: a.duration.map(Duration::from_secs_f64),
-        all_states: a.all_states,
+        mode,
+        exclude_wait: a.exclude_wait,
+        min_wait: Duration::from_millis(a.min_wait_ms),
         per_thread: a.per_thread,
         max_depth: a.max_depth.max(1),
     };
     eprintln!(
         "flame: sampling pid {pid} at {} Hz ({}){}",
         a.freq,
-        if a.all_states { "wall-clock" } else { "on-CPU" },
+        mode.to_possible_value().unwrap().get_name(),
         if spawned { "" } else { " — Ctrl-C to stop" }
     );
 
@@ -209,10 +230,13 @@ fn record(a: RecordArgs) -> Result<ExitCode> {
     if spawned {
         let mut st = raw.exit_status.unwrap_or(-1);
         if st == -1 {
-            if raw.timed_out || raw.exit_status.is_none() {
-                unsafe { libc::kill(pid, libc::SIGTERM) };
+            let exited = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
+            if exited == 0 {
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                    libc::waitpid(pid, &mut st, 0);
+                }
             }
-            unsafe { libc::waitpid(pid, &mut st, 0) };
         }
         if !raw.timed_out {
             if libc::WIFEXITED(st) {
@@ -227,8 +251,9 @@ fn record(a: RecordArgs) -> Result<ExitCode> {
     resolver.load_perf_map();
 
     if symbols::debug_enabled() {
-        for ((_, frames), n) in raw.stacks.iter().take(6) {
-            let v: Vec<String> = frames
+        for (stack, n) in raw.stacks.iter().take(6) {
+            let v: Vec<String> = stack
+                .frames
                 .iter()
                 .map(|a| format!("{a:#x}={}", resolver.resolve(*a)))
                 .collect();
@@ -241,10 +266,11 @@ fn record(a: RecordArgs) -> Result<ExitCode> {
     }
     let mut cache: HashMap<u64, String> = HashMap::new();
     let mut profile = Profile::default();
-    for ((thread, frames), count) in &raw.stacks {
-        let mut names: Vec<&str> = Vec::with_capacity(frames.len() + 1);
-        let resolved: Vec<String> = frames
+    for (stack, count) in &raw.stacks {
+        let resolved: Vec<String> = stack
+            .frames
             .iter()
+            .rev()
             .map(|&addr| {
                 cache
                     .entry(addr)
@@ -252,18 +278,23 @@ fn record(a: RecordArgs) -> Result<ExitCode> {
                     .clone()
             })
             .collect();
-        if !thread.is_empty() {
-            names.push(thread);
+        let mut names = Vec::with_capacity(resolved.len() + 2);
+        if !stack.thread.is_empty() {
+            names.push(&*stack.thread);
         }
-        names.extend(resolved.iter().rev().map(String::as_str));
-        // Unresolvable frames at the very bottom are the kernel-built initial stack (seen when
-        // sampling inside the dynamic loader at startup), not code. They carry no information.
-        let skip = names.iter().take_while(|n| **n == "[unknown]").count();
-        if skip == names.len() {
-            names.truncate(0);
+        // The dynamic loader's kernel-built initial stack can contain non-code addresses.
+        names.extend(
+            resolved
+                .iter()
+                .map(String::as_str)
+                .skip_while(|name| *name == "[unknown]"),
+        );
+        let wait;
+        if let Some(category) = &stack.wait {
+            wait = format!("[off-cpu: {category}]");
+            names.push(&wait);
+        } else if names.is_empty() {
             names.push("[unknown]");
-        } else {
-            names.drain(..skip);
         }
         profile.add(&names.join(";"), *count);
     }
@@ -277,13 +308,13 @@ fn record(a: RecordArgs) -> Result<ExitCode> {
         0.0
     };
     eprintln!(
-        "flame: {} samples over {:.1}s at {} Hz · {} thread(s) sampled · each sample stops the thread for {:.0}µs on average (≈{:.2}% of its time)",
+        "flame: {} samples over {:.1}s at {} Hz · {} thread(s) sampled · on-CPU pause {:.0}µs per sample (≈{:.2}% of its time)",
         raw.samples,
         wall,
         a.freq,
         raw.sampled.len(),
-        if raw.samples > 0 {
-            raw.paused.as_secs_f64() * 1e6 / raw.samples as f64
+        if raw.cpu_samples > 0 {
+            raw.paused.as_secs_f64() * 1e6 / raw.cpu_samples as f64
         } else {
             0.0
         },
@@ -309,9 +340,14 @@ fn record(a: RecordArgs) -> Result<ExitCode> {
             raw.truncated, opts.max_depth
         );
     }
+    if raw.wait_info_unavailable {
+        eprintln!(
+            "flame: note: some /proc syscall, wchan or stack data was unavailable; wait labels or stacks may be incomplete"
+        );
+    }
     if raw.samples == 0 {
         eprintln!(
-            "flame: no samples. Either the process was idle (only on-CPU threads are sampled; try --all-states) or it ended immediately."
+            "flame: no samples. The process may have ended quickly or had no threads matching the sampling mode and filters."
         );
     } else if raw.shallow * 2 > raw.samples {
         eprintln!(
@@ -329,7 +365,11 @@ fn record(a: RecordArgs) -> Result<ExitCode> {
         profile.write_folded(&mut f)?;
         f.flush()?;
     }
+    let sample_interval = 1.0 / f64::from(a.freq);
     let meta = render::Meta {
+        unit: Some("seconds"),
+        mode: Some(mode),
+        sample_interval: Some(sample_interval),
         hz: Some(a.freq),
         secs: Some(wall),
         threads: Some(raw.sampled.len()),
@@ -341,6 +381,16 @@ fn record(a: RecordArgs) -> Result<ExitCode> {
     if profile.total() > 0 {
         eprintln!("\nhottest functions:");
         profile.write_top(10, &mut std::io::stderr().lock())?;
+    }
+    if mode != Mode::OnCpu {
+        eprintln!("\noff-CPU waits (share of sampled thread-time):");
+        for (category, count) in profile.wait_totals().into_iter().take(5) {
+            eprintln!(
+                "  {:>8.3} s  {:>5.1}%  {category}",
+                count as f64 * sample_interval,
+                100.0 * count as f64 / profile.total() as f64
+            );
+        }
     }
     if let Ok(path) = a.output.canonicalize() {
         use std::fmt::Write as _;
